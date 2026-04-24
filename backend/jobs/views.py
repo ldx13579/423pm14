@@ -165,19 +165,12 @@ class JobViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
     def apply(self, request, pk=None):
-        job = self.get_object()
         user = request.user
         
         if user.role != 'student':
             return Response(
                 {'error': '只有学生可以申请岗位'},
                 status=status.HTTP_403_FORBIDDEN
-            )
-        
-        if not job.is_available():
-            return Response(
-                {'error': '该岗位不可申请'},
-                status=status.HTTP_400_BAD_REQUEST
             )
         
         try:
@@ -188,13 +181,27 @@ class JobViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        if JobApplication.objects.filter(job=job, student=student).exists():
-            return Response(
-                {'error': '您已经申请过该岗位'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
         with transaction.atomic():
+            try:
+                job = Job.objects.select_for_update().get(pk=pk)
+            except Job.DoesNotExist:
+                return Response(
+                    {'error': '岗位不存在'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            
+            if not job.is_available():
+                return Response(
+                    {'error': '该岗位不可申请'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            if JobApplication.objects.filter(job=job, student=student).exists():
+                return Response(
+                    {'error': '您已经申请过该岗位'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
             application = JobApplication.objects.create(
                 job=job,
                 student=student,
@@ -202,7 +209,7 @@ class JobViewSet(viewsets.ModelViewSet):
             )
             
             if job.vacancies == 1:
-                self._handle_single_vacancy(job)
+                self._handle_single_vacancy_atomic(job)
         
         serializer = JobApplicationSerializer(application)
         return Response({
@@ -210,33 +217,46 @@ class JobViewSet(viewsets.ModelViewSet):
             'application': serializer.data
         }, status=status.HTTP_201_CREATED)
     
-    def _handle_single_vacancy(self, job):
-        applications = JobApplication.objects.filter(
-            job=job,
-            status='pending'
-        ).order_by('-priority_score', 'applied_at')
-        
-        if applications.exists():
-            selected = applications.first()
+    def _handle_single_vacancy_atomic(self, job):
+        with transaction.atomic():
+            job = Job.objects.select_for_update().get(pk=job.pk)
             
-            with transaction.atomic():
-                selected.status = 'approved'
-                selected.processed_at = timezone.now()
-                selected.save()
-                
-                job.filled_count = 1
-                job.status = 'filled'
-                job.save()
-                
-                JobAssignment.objects.create(
-                    job=job,
-                    student=selected.student,
-                    application=selected,
-                    start_date=job.work_start_date,
-                    status='active'
-                )
-                
-                applications.exclude(pk=selected.pk).update(status='rejected', processed_at=timezone.now())
+            if job.filled_count >= job.vacancies:
+                return
+            
+            applications = list(JobApplication.objects.select_for_update().filter(
+                job=job,
+                status='pending'
+            ).order_by('-priority_score', 'applied_at'))
+            
+            if not applications:
+                return
+            
+            selected = applications[0]
+            others = applications[1:]
+            
+            selected.status = 'approved'
+            selected.processed_at = timezone.now()
+            selected.save(update_fields=['status', 'processed_at'])
+            
+            Job.objects.filter(pk=job.pk).update(
+                filled_count=F('filled_count') + 1,
+                status='filled'
+            )
+            
+            JobAssignment.objects.create(
+                job=job,
+                student=selected.student,
+                application=selected,
+                start_date=job.work_start_date,
+                status='active'
+            )
+            
+            now = timezone.now()
+            for app in others:
+                app.status = 'rejected'
+                app.processed_at = now
+                app.save(update_fields=['status', 'processed_at'])
 
 
 class JobApplicationViewSet(viewsets.ReadOnlyModelViewSet):
@@ -263,7 +283,6 @@ class JobApplicationViewSet(viewsets.ReadOnlyModelViewSet):
     
     @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
     def approve(self, request, pk=None):
-        application = self.get_object()
         user = request.user
         
         if user.role not in ['admin', 'employer']:
@@ -272,29 +291,54 @@ class JobApplicationViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        if application.status != 'pending':
-            return Response(
-                {'error': '该申请已处理'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        job = application.job
-        if job.filled_count >= job.vacancies:
-            return Response(
-                {'error': '岗位已招满'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
         with transaction.atomic():
+            try:
+                application = JobApplication.objects.select_for_update().get(pk=pk)
+            except JobApplication.DoesNotExist:
+                return Response(
+                    {'error': '申请不存在'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            
+            if application.status != 'pending':
+                return Response(
+                    {'error': '该申请已处理'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            job = Job.objects.select_for_update().get(pk=application.job_id)
+            
+            if job.filled_count >= job.vacancies:
+                return Response(
+                    {'error': '岗位已招满'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
             application.status = 'approved'
             application.processed_at = timezone.now()
             application.processed_by = user
-            application.save()
+            application.save(update_fields=['status', 'processed_at', 'processed_by'])
             
-            job.filled_count += 1
-            if job.filled_count >= job.vacancies:
-                job.status = 'filled'
-            job.save()
+            Job.objects.filter(pk=job.pk).update(
+                filled_count=F('filled_count') + 1
+            )
+            
+            updated_count = Job.objects.filter(
+                pk=job.pk,
+                filled_count__gte=F('vacancies')
+            ).update(status='filled')
+            
+            if updated_count > 0:
+                with transaction.atomic():
+                    pending_apps = list(JobApplication.objects.select_for_update().filter(
+                        job=job,
+                        status='pending'
+                    ))
+                    now = timezone.now()
+                    for app in pending_apps:
+                        app.status = 'rejected'
+                        app.processed_at = now
+                        app.save(update_fields=['status', 'processed_at'])
             
             JobAssignment.objects.create(
                 job=job,
@@ -312,7 +356,6 @@ class JobApplicationViewSet(viewsets.ReadOnlyModelViewSet):
     
     @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
     def reject(self, request, pk=None):
-        application = self.get_object()
         user = request.user
         
         if user.role not in ['admin', 'employer']:
@@ -321,16 +364,25 @@ class JobApplicationViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        if application.status != 'pending':
-            return Response(
-                {'error': '该申请已处理'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        application.status = 'rejected'
-        application.processed_at = timezone.now()
-        application.processed_by = user
-        application.save()
+        with transaction.atomic():
+            try:
+                application = JobApplication.objects.select_for_update().get(pk=pk)
+            except JobApplication.DoesNotExist:
+                return Response(
+                    {'error': '申请不存在'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            
+            if application.status != 'pending':
+                return Response(
+                    {'error': '该申请已处理'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            application.status = 'rejected'
+            application.processed_at = timezone.now()
+            application.processed_by = user
+            application.save(update_fields=['status', 'processed_at', 'processed_by'])
         
         serializer = self.get_serializer(application)
         return Response({
