@@ -101,6 +101,78 @@ class StudentProfile(models.Model):
         if self.sunday_available:
             days.append('周日')
         return days
+    
+    def get_time_slots(self):
+        slots = list(self.available_time_slots.filter(is_active=True).order_by('day_of_week', 'start_time'))
+        if slots:
+            return slots
+        
+        default_slots = []
+        day_map = {
+            0: ('monday_available', '周一'),
+            1: ('tuesday_available', '周二'),
+            2: ('wednesday_available', '周三'),
+            3: ('thursday_available', '周四'),
+            4: ('friday_available', '周五'),
+            5: ('saturday_available', '周六'),
+            6: ('sunday_available', '周日'),
+        }
+        for day_idx, (field_name, day_name) in day_map.items():
+            if getattr(self, field_name, True):
+                default_slots.append({
+                    'day_of_week': day_idx,
+                    'day_name': day_name,
+                    'start_time': self.available_start_time,
+                    'end_time': self.available_end_time,
+                })
+        return default_slots
+
+
+class AvailableTimeSlot(models.Model):
+    DAY_CHOICES = (
+        (0, '周一'),
+        (1, '周二'),
+        (2, '周三'),
+        (3, '周四'),
+        (4, '周五'),
+        (5, '周六'),
+        (6, '周日'),
+    )
+    
+    student = models.ForeignKey(
+        StudentProfile, 
+        on_delete=models.CASCADE, 
+        related_name='available_time_slots',
+        verbose_name='学生'
+    )
+    
+    day_of_week = models.IntegerField('星期', choices=DAY_CHOICES)
+    start_time = models.TimeField('开始时间')
+    end_time = models.TimeField('结束时间')
+    
+    is_active = models.BooleanField('是否启用', default=True)
+    priority = models.IntegerField('优先级', default=0)
+    notes = models.CharField('备注', max_length=100, blank=True, null=True)
+    
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+    updated_at = models.DateTimeField('更新时间', auto_now=True)
+    
+    class Meta:
+        verbose_name = '可用时间段'
+        verbose_name_plural = '可用时间段'
+        ordering = ['day_of_week', 'start_time']
+        unique_together = ['student', 'day_of_week', 'start_time', 'end_time']
+    
+    def __str__(self):
+        return f"{self.get_day_of_week_display()} {self.start_time}-{self.end_time}"
+    
+    def duration_minutes(self):
+        from datetime import datetime
+        if self.start_time and self.end_time:
+            start = datetime.combine(datetime.today(), self.start_time)
+            end = datetime.combine(datetime.today(), self.end_time)
+            return int((end - start).total_seconds() / 60)
+        return 0
 
 
 class EmployerProfile(models.Model):
@@ -278,8 +350,27 @@ class StudentTraining(models.Model):
         return True
     
     def save(self, *args, **kwargs):
-        if self.status == 'passed' and not self.expires_at and self.training.valid_days > 0:
+        is_new = self.pk is None
+        old_status = None
+        
+        if not is_new:
+            try:
+                old_instance = StudentTraining.objects.get(pk=self.pk)
+                old_status = old_instance.status
+            except StudentTraining.DoesNotExist:
+                pass
+        
+        is_first_pass = (
+            self.status == 'passed' and
+            (old_status is None or old_status != 'passed') and
+            self.expires_at is None and
+            self.training and self.training.valid_days > 0
+        )
+        
+        if is_first_pass:
             self.expires_at = timezone.now() + timedelta(days=self.training.valid_days)
+            self.passed_at = timezone.now()
+        
         super().save(*args, **kwargs)
 
 
@@ -316,7 +407,49 @@ class ExamRecord(models.Model):
     def __str__(self):
         return f"{self.student.user.username} - {self.training.title} - {self.score}分"
     
+    @classmethod
+    def create_with_question_snapshot(cls, student, training, student_training=None):
+        """
+        创建考试记录并保存题目快照（历史成绩不受后续修改影响）
+        
+        Args:
+            student: StudentProfile 实例
+            training: SafetyTraining 实例
+            student_training: StudentTraining 实例（可选）
+        
+        Returns:
+            ExamRecord: 新创建的考试记录
+        """
+        questions = training.questions.filter(is_active=True).order_by('order')
+        
+        questions_snapshot = []
+        for q in questions:
+            questions_snapshot.append({
+                'id': q.id,
+                'type': q.type,
+                'question': q.question,
+                'options': q.options,
+                'correct_answer': q.correct_answer,
+                'explanation': q.explanation,
+                'order': q.order,
+            })
+        
+        exam_record = cls.objects.create(
+            student=student,
+            training=training,
+            student_training=student_training,
+            questions=questions_snapshot,
+            total_score=100,
+            status='in_progress',
+            started_at=timezone.now()
+        )
+        
+        return exam_record
+    
     def calculate_score(self):
+        """
+        使用快照中的题目计算分数，确保历史成绩不受后续题目修改影响
+        """
         if not self.questions or not self.answers:
             return 0
         
@@ -341,7 +474,11 @@ class ExamRecord(models.Model):
         else:
             self.score = 0
         
-        self.is_passed = self.score >= self.training.pass_score
+        if self.training:
+            self.is_passed = self.score >= self.training.pass_score
+        else:
+            self.is_passed = self.score >= 80
+        
         self.status = 'completed'
         self.completed_at = timezone.now()
         
@@ -349,3 +486,17 @@ class ExamRecord(models.Model):
             self.time_spent_seconds = int((self.completed_at - self.started_at).total_seconds())
         
         return self.score
+    
+    def get_question_at(self, index):
+        """
+        从快照中获取指定位置的题目
+        """
+        if 0 <= index < len(self.questions):
+            return self.questions[index]
+        return None
+    
+    def get_total_questions(self):
+        """
+        获取题目总数（从快照中）
+        """
+        return len(self.questions)

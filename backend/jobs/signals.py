@@ -214,35 +214,127 @@ def update_job_popularity(job_id):
         pass
 
 
-def check_employer_blacklist(employer):
+def should_blacklist_employer(employer, threshold=3):
+    """
+    检查用工方是否应该被列入黑名单（只检查，不保存）
+    
+    Returns:
+        tuple: (should_blacklist, reason)
+    """
+    if employer.is_blacklisted:
+        return False, "已在黑名单中"
+    
+    if employer.bad_rating_count >= threshold:
+        reason = f"累计{employer.bad_rating_count}次差评，达到黑名单阈值{threshold}"
+        return True, reason
+    
+    return False, None
+
+
+def blacklist_employer(employer, reason=None, days=30, trigger_type='bad_rating', trigger_count=0):
+    """
+    将用工方列入黑名单（独立方法，供定时任务或手动调用）
+    
+    Args:
+        employer: EmployerProfile 实例
+        reason: 黑名单原因
+        days: 黑名单天数
+        trigger_type: 触发类型
+        trigger_count: 触发计数
+    """
     from users.models import BlacklistRecord
     
-    BAD_RATING_THRESHOLD = 3
+    if employer.is_blacklisted:
+        return False, "用工方已在黑名单中"
     
-    if employer.bad_rating_count >= BAD_RATING_THRESHOLD and not employer.is_blacklisted:
-        with transaction.atomic():
-            employer.is_blacklisted = True
-            employer.blacklist_reason = f"连续{employer.bad_rating_count}次差评，自动列入黑名单"
-            employer.blacklisted_at = timezone.now()
-            employer.blacklist_expires_at = timezone.now() + timezone.timedelta(days=30)
-            employer.save(update_fields=[
-                'is_blacklisted', 'blacklist_reason', 
-                'blacklisted_at', 'blacklist_expires_at'
-            ])
-            
-            BlacklistRecord.objects.create(
-                employer=employer,
-                type='bad_rating',
-                reason=f"累计{employer.bad_rating_count}次差评触发自动黑名单",
-                trigger_rating_count=employer.bad_rating_count,
-                is_active=True,
-                expires_at=employer.blacklist_expires_at
+    with transaction.atomic():
+        employer.is_blacklisted = True
+        employer.blacklist_reason = reason or f"累计{trigger_count}次差评，自动列入黑名单"
+        employer.blacklisted_at = timezone.now()
+        employer.blacklist_expires_at = timezone.now() + timezone.timedelta(days=days)
+        employer.save(update_fields=[
+            'is_blacklisted', 'blacklist_reason', 
+            'blacklisted_at', 'blacklist_expires_at'
+        ])
+        
+        BlacklistRecord.objects.create(
+            employer=employer,
+            type=trigger_type,
+            reason=employer.blacklist_reason,
+            trigger_rating_count=trigger_count,
+            is_active=True,
+            expires_at=employer.blacklist_expires_at
+        )
+        
+        closed_count = Job.objects.filter(
+            employer=employer,
+            status='open'
+        ).update(status='closed')
+        
+        return True, f"成功将用工方列入黑名单，关闭了 {closed_count} 个岗位"
+
+
+def run_blacklist_check(threshold=3):
+    """
+    运行黑名单检查（供定时任务调用）
+    
+    遍历所有不在黑名单但差评次数达到阈值的用工方，执行黑名单操作
+    """
+    from users.models import EmployerProfile
+    
+    results = {
+        'checked': 0,
+        'blacklisted': 0,
+        'errors': []
+    }
+    
+    employers = EmployerProfile.objects.filter(
+        is_blacklisted=False,
+        bad_rating_count__gte=threshold
+    )
+    
+    results['checked'] = employers.count()
+    
+    for employer in employers:
+        try:
+            success, message = blacklist_employer(
+                employer,
+                trigger_count=employer.bad_rating_count
             )
-            
-            Job.objects.filter(
-                employer=employer,
-                status='open'
-            ).update(status='closed')
+            if success:
+                results['blacklisted'] += 1
+            else:
+                results['errors'].append(f"{employer.company_name}: {message}")
+        except Exception as e:
+            results['errors'].append(f"{employer.company_name}: {str(e)}")
+    
+    return results
+
+
+def unblacklist_employer(employer, reason=None):
+    """
+    解除用工方黑名单
+    
+    Args:
+        employer: EmployerProfile 实例
+        reason: 解除原因
+    """
+    from users.models import BlacklistRecord
+    
+    if not employer.is_blacklisted:
+        return False, "用工方不在黑名单中"
+    
+    with transaction.atomic():
+        employer.is_blacklisted = False
+        employer.blacklist_reason = reason or "手动解除黑名单"
+        employer.save(update_fields=['is_blacklisted', 'blacklist_reason'])
+        
+        BlacklistRecord.objects.filter(
+            employer=employer,
+            is_active=True
+        ).update(is_active=False)
+        
+        return True, "已解除黑名单"
 
 
 def check_student_training_requirement(student):

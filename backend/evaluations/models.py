@@ -3,7 +3,6 @@ from django.db import transaction
 from django.utils import timezone
 from users.models import CustomUser, StudentProfile, EmployerProfile
 from jobs.models import JobAssignment
-from jobs.signals import check_employer_blacklist
 
 
 class Evaluation(models.Model):
@@ -69,9 +68,6 @@ class Evaluation(models.Model):
                     
                     employer_profile.save()
                     
-                    if employer_profile.bad_rating_count >= 3:
-                        check_employer_blacklist(employer_profile)
-                            
             except EmployerProfile.DoesNotExist:
                 pass
         elif self.type == 'employer_to_student':
