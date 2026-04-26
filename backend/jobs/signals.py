@@ -1,10 +1,10 @@
-from django.db.models.signals import post_save, pre_save
+from django.db.models.signals import post_save, pre_save, post_delete
 from django.dispatch import receiver
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import F
 
-from .models import Job, JobApplication, JobAssignment
+from .models import Job, JobApplication, JobAssignment, JobViewLog
 
 
 @receiver(pre_save, sender=JobApplication)
@@ -23,6 +23,12 @@ def job_application_pre_save(sender, instance, **kwargs):
 def job_application_post_save(sender, instance, created, **kwargs):
     old_status = getattr(instance, '_old_status', None)
     new_status = instance.status
+    
+    if created:
+        Job.objects.filter(pk=instance.job_id).update(
+            application_count=F('application_count') + 1
+        )
+        update_job_popularity(instance.job_id)
     
     if old_status == new_status:
         return
@@ -183,3 +189,79 @@ def handle_job_marked_as_closed(job):
 
 def handle_job_reopened(job):
     pass
+
+
+@receiver(post_save, sender=JobViewLog)
+def job_view_log_post_save(sender, instance, created, **kwargs):
+    if created:
+        Job.objects.filter(pk=instance.job_id).update(
+            view_count=F('view_count') + 1
+        )
+        update_job_popularity(instance.job_id)
+
+
+def update_job_popularity(job_id):
+    try:
+        job = Job.objects.get(pk=job_id)
+        view_score = job.view_count * 0.3
+        application_score = job.application_count * 0.5
+        days_since_created = max(1, (timezone.now().date() - job.created_at.date()).days)
+        recency_factor = 1.0 / (days_since_created ** 0.1)
+        popularity_score = (view_score + application_score) * recency_factor
+        job.popularity_score = round(popularity_score, 2)
+        job.save(update_fields=['popularity_score'])
+    except Job.DoesNotExist:
+        pass
+
+
+def check_employer_blacklist(employer):
+    from users.models import BlacklistRecord
+    
+    BAD_RATING_THRESHOLD = 3
+    
+    if employer.bad_rating_count >= BAD_RATING_THRESHOLD and not employer.is_blacklisted:
+        with transaction.atomic():
+            employer.is_blacklisted = True
+            employer.blacklist_reason = f"连续{employer.bad_rating_count}次差评，自动列入黑名单"
+            employer.blacklisted_at = timezone.now()
+            employer.blacklist_expires_at = timezone.now() + timezone.timedelta(days=30)
+            employer.save(update_fields=[
+                'is_blacklisted', 'blacklist_reason', 
+                'blacklisted_at', 'blacklist_expires_at'
+            ])
+            
+            BlacklistRecord.objects.create(
+                employer=employer,
+                type='bad_rating',
+                reason=f"累计{employer.bad_rating_count}次差评触发自动黑名单",
+                trigger_rating_count=employer.bad_rating_count,
+                is_active=True,
+                expires_at=employer.blacklist_expires_at
+            )
+            
+            Job.objects.filter(
+                employer=employer,
+                status='open'
+            ).update(status='closed')
+
+
+def check_student_training_requirement(student):
+    from users.models import StudentTraining, SafetyTraining
+    
+    mandatory_trainings = SafetyTraining.objects.filter(
+        is_active=True,
+        is_mandatory=True
+    )
+    
+    for training in mandatory_trainings:
+        try:
+            student_training = StudentTraining.objects.get(
+                student=student,
+                training=training
+            )
+            if not student_training.is_valid():
+                return False, f"培训《{training.title}》已过期或未通过"
+        except StudentTraining.DoesNotExist:
+            return False, f"未完成必修培训《{training.title}》"
+    
+    return True, None

@@ -1,7 +1,9 @@
 from django.db import models
+from django.db import transaction
 from django.utils import timezone
 from users.models import CustomUser, StudentProfile, EmployerProfile
 from jobs.models import JobAssignment
+from jobs.signals import check_employer_blacklist
 
 
 class Evaluation(models.Model):
@@ -61,7 +63,15 @@ class Evaluation(models.Model):
                     total = sum(e.rating for e in evaluations)
                     employer_profile.average_rating = round(total / count, 2)
                     employer_profile.rating_count = count
+                    
+                    if self.rating <= 2:
+                        employer_profile.bad_rating_count += 1
+                    
                     employer_profile.save()
+                    
+                    if employer_profile.bad_rating_count >= 3:
+                        check_employer_blacklist(employer_profile)
+                            
             except EmployerProfile.DoesNotExist:
                 pass
         elif self.type == 'employer_to_student':

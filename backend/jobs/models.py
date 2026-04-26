@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import F
 from django.utils import timezone
 from users.models import CustomUser, Major, Skill, EmployerProfile, StudentProfile
 
@@ -46,6 +47,10 @@ class Job(models.Model):
     
     vacancies = models.IntegerField('招聘人数', default=1)
     filled_count = models.IntegerField('已招人数', default=0)
+    
+    view_count = models.IntegerField('浏览量', default=0)
+    application_count = models.IntegerField('申请人数', default=0)
+    popularity_score = models.FloatField('热度分数', default=0.0)
     
     status = models.CharField('状态', max_length=20, choices=STATUS_CHOICES, default='open')
     application_deadline = models.DateTimeField('报名截止时间')
@@ -167,3 +172,25 @@ class JobAssignment(models.Model):
     
     def __str__(self):
         return f"{self.student.user.username} - {self.job.title}"
+
+
+class JobViewLog(models.Model):
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name='view_logs')
+    student = models.ForeignKey(StudentProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='job_view_logs')
+    user = models.ForeignKey(CustomUser, on_delete=models.SET_NULL, null=True, blank=True)
+    ip_address = models.CharField('IP地址', max_length=50, blank=True, null=True)
+    user_agent = models.CharField('用户代理', max_length=500, blank=True, null=True)
+    view_duration = models.IntegerField('浏览时长(秒)', default=0)
+    
+    created_at = models.DateTimeField('浏览时间', auto_now_add=True)
+    
+    class Meta:
+        verbose_name = '岗位浏览记录'
+        verbose_name_plural = '岗位浏览记录'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['job', 'created_at']),
+        ]
+    
+    def __str__(self):
+        return f"{self.job.title} - {self.created_at}"
