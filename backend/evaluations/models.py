@@ -68,6 +68,18 @@ class Evaluation(models.Model):
                     
                     employer_profile.save()
                     
+                    if self.rating <= 2:
+                        from jobs.signals import should_blacklist_employer, blacklist_employer
+                        
+                        should_blacklist, reason = should_blacklist_employer(employer_profile)
+                        if should_blacklist:
+                            blacklist_employer(
+                                employer_profile,
+                                reason=reason,
+                                trigger_type='bad_rating',
+                                trigger_count=employer_profile.bad_rating_count
+                            )
+                    
             except EmployerProfile.DoesNotExist:
                 pass
         elif self.type == 'employer_to_student':
